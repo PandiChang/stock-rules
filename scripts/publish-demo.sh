@@ -22,7 +22,9 @@ else
 fi
 
 WT=/tmp/sr-pages
-[ -d "$WT" ] || git worktree add -b gh-pages "$WT"
+if [ ! -d "$WT" ]; then
+  git worktree add "$WT" gh-pages 2>/dev/null || git worktree add -b gh-pages "$WT"
+fi
 cd "$WT" && git pull -q origin gh-pages || true
 mkdir -p demo
 cp -r ~/workspace/bounty/base-stocks/repo/frontend/. demo/
