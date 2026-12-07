@@ -164,6 +164,81 @@ async function main() {
   await reverts("execute deactivated rule", engine.connect(keeper).executeRule(dcaId), "rule inactive");
   ok("portfolioValue positive for alice", (await engine.portfolioValue(alice.address)) > 0n);
 
+  console.log("== Regression: second-pass findings F1/F2/F5 ==");
+  const [, , , , carol] = await ethers.getSigners();
+  // F1: dust portfolio (1 wei of one stock) rebalances into zero legs.
+  // It must revert instead of recording a phantom execution with no receipt.
+  await aapl.mint(carol.address, 1n);
+  await aapl.connect(carol).approve(engineAddr, 1n);
+  await engine.connect(carol).deposit(await aapl.getAddress(), 1n);
+  const dustId = await engine.connect(carol).createRebalanceRule.staticCall(
+    [await aapl.getAddress(), await nvda.getAddress()],
+    [5000, 5000]
+  );
+  await engine.connect(carol).createRebalanceRule([await aapl.getAddress(), await nvda.getAddress()], [5000, 5000]);
+  await reverts("dust rebalance settles nothing", engine.connect(keeper).executeRule(dustId), "nothing to rebalance");
+  // F2: a buy leg whose spend buys < 1 wei at the current price is skipped,
+  // not a whole-rebalance revert. Fresh engine: Dave holds only a dust AAPL
+  // position; the rebalance sells half of it (settles) and the NVDA buy leg
+  // prices out to 0 wei at a $10^12 demo price (skipped, no revert).
+  const feed3 = await (await ethers.getContractFactory("PriceFeed")).deploy();
+  const usdc3 = await (await ethers.getContractFactory("MockToken")).deploy("Test USD Coin (mock)", "tUSDC");
+  const aapl3 = await (await ethers.getContractFactory("MockToken")).deploy("Simulated Apple Inc. (mock)", "mAAPL");
+  const nvda3 = await (await ethers.getContractFactory("MockToken")).deploy("Simulated NVIDIA Corp. (mock)", "mNVDA");
+  const engine3 = await (await ethers.getContractFactory("RuleEngine")).deploy(
+    await feed3.getAddress(),
+    await usdc3.getAddress(),
+    [await aapl3.getAddress(), await nvda3.getAddress()]
+  );
+  const e3 = await engine3.getAddress();
+  await feed3.setPrice(await aapl3.getAddress(), E(232));
+  await feed3.setPrice(await nvda3.getAddress(), 10n ** 30n); // $10^12 per share
+  for (const [tok, amt] of [
+    [usdc3, E(1_000_000)],
+    [aapl3, E(1_000_000)],
+    [nvda3, E(1_000_000)],
+  ]) {
+    await tok.mint(owner.address, amt);
+    await tok.approve(e3, amt);
+    await engine3.fundPool(await tok.getAddress(), amt);
+  }
+  const dave = (await ethers.getSigners())[5];
+  await aapl3.mint(dave.address, 1_000_000n);
+  await aapl3.connect(dave).approve(e3, 1_000_000n);
+  await engine3.connect(dave).deposit(await aapl3.getAddress(), 1_000_000n);
+  const f2Id = await engine3.connect(dave).createRebalanceRule.staticCall(
+    [await aapl3.getAddress(), await nvda3.getAddress()],
+    [5000, 5000]
+  );
+  await engine3.connect(dave).createRebalanceRule([await aapl3.getAddress(), await nvda3.getAddress()], [5000, 5000]);
+  await engine3.connect(keeper).executeRule(f2Id);
+  ok("F2 rebalance settles sell leg, skips sub-wei buy leg", (await engine3.executionCount()) === 1n);
+  // F5: faucet with a stock the pool cannot cover still pays out the rest,
+  // and the shortfall is observable (no FaucetShares event for that stock).
+  const feed2 = await (await ethers.getContractFactory("PriceFeed")).deploy();
+  const usdc2 = await (await ethers.getContractFactory("MockToken")).deploy("Test USD Coin (mock)", "tUSDC");
+  const aapl2 = await (await ethers.getContractFactory("MockToken")).deploy("Simulated Apple Inc. (mock)", "mAAPL");
+  const engine2 = await (await ethers.getContractFactory("RuleEngine")).deploy(
+    await feed2.getAddress(),
+    await usdc2.getAddress(),
+    [await aapl2.getAddress()]
+  );
+  const e2 = await engine2.getAddress();
+  await usdc2.mint(owner.address, E(100_000));
+  await usdc2.approve(e2, E(100_000));
+  await engine2.fundPool(await usdc2.getAddress(), E(100_000));
+  await aapl2.mint(owner.address, E(5)); // only 5 shares in pool, faucet wants 10
+  await aapl2.approve(e2, E(5));
+  await engine2.fundPool(await aapl2.getAddress(), E(5));
+  const f5tx = await engine2.connect(carol).claimFaucet();
+  const f5rc = await f5tx.wait();
+  const shareEvents = f5rc.logs.filter((l) => {
+    try { return engine2.interface.parseLog(l)?.name === "FaucetShares"; } catch { return false; }
+  });
+  ok("F5 faucet pays USDC despite share shortfall", (await engine2.ledger(carol.address, await usdc2.getAddress())) === E(10_000));
+  ok("F5 shortfall stock visibly skipped (no event, zero balance)",
+    (await engine2.ledger(carol.address, await aapl2.getAddress())) === 0n && shareEvents.length === 0);
+
   console.log(`\nALL ${passed} CHECKS PASSED`);
   console.log(`Rules created: ${await engine.ruleCount()}, executions recorded: ${await engine.executionCount()}`);
 }

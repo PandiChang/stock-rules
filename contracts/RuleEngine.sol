@@ -85,6 +85,7 @@ contract RuleEngine {
     Execution[] public executions;
 
     event FaucetClaimed(address indexed user, uint256 usdcAmount);
+    event FaucetShares(address indexed user, address indexed token, uint256 amount);
     event Deposited(address indexed user, address indexed token, uint256 amount);
     event Withdrawn(address indexed user, address indexed token, uint256 amount);
     event RuleCreated(uint256 indexed id, address indexed owner, RuleKind kind);
@@ -113,14 +114,15 @@ contract RuleEngine {
         lastFaucet[msg.sender] = block.timestamp;
         ledger[address(this)][usdc] -= FAUCET_USDC;
         ledger[msg.sender][usdc] += FAUCET_USDC;
+        emit FaucetClaimed(msg.sender, FAUCET_USDC);
         for (uint256 i = 0; i < stockList.length; i++) {
             address t = stockList[i];
             if (ledger[address(this)][t] >= FAUCET_SHARES) {
                 ledger[address(this)][t] -= FAUCET_SHARES;
                 ledger[msg.sender][t] += FAUCET_SHARES;
+                emit FaucetShares(msg.sender, t, FAUCET_SHARES);
             }
         }
-        emit FaucetClaimed(msg.sender, FAUCET_USDC);
     }
 
     /// @notice Donate tokens into the simulation pool. The funder's tokens move
@@ -292,6 +294,7 @@ contract RuleEngine {
         }
         require(drifted, "RuleEngine: drift below threshold");
 
+        uint256 execBefore = executions.length;
         // Sell overweight legs first to free up USDC, then buy underweight legs.
         for (uint256 i = 0; i < n; i++) {
             uint256 target = (total * r.rbWeights[i]) / 10_000;
@@ -308,9 +311,17 @@ contract RuleEngine {
                 uint256 need = target - values[i];
                 uint256 avail = ledger[r.owner][usdc];
                 uint256 spend = need < avail ? need : avail;
-                if (spend > 0) _buyLeg(id, r.owner, r.rbTokens[i], spend);
+                // Skip legs whose spend buys less than 1 wei of the stock at
+                // the current price; otherwise _buy would revert the whole
+                // rebalance even though other legs could settle.
+                if (spend > 0 && (spend * 1 ether) / prices[i] > 0) {
+                    _buyLeg(id, r.owner, r.rbTokens[i], spend);
+                }
             }
         }
+        // A rebalance that settles no leg must not count as an execution:
+        // every successful executeRule leaves at least one public receipt.
+        require(executions.length > execBefore, "RuleEngine: nothing to rebalance");
     }
 
     function _sellLeg(uint256 id, address user, address token, uint256 tokenAmt) internal {
