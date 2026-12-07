@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+<title>StockRules 一次性部署页（Base Sepolia 测试网）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 16px; background: #f6f7f9; color: #1a1d21; }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  .sub { color: #555; font-size: 14px; margin-bottom: 12px; line-height: 1.6; }
+  .card { background: #fff; border: 1px solid #e2e5ea; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  .ok { color: #0a7d33; font-weight: 600; }
+  .bad { color: #c81e1e; font-weight: 700; }
+  .warn { color: #b25e09; font-weight: 600; }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+  button.big { display: block; width: 100%; padding: 16px; font-size: 17px; font-weight: 700; border: none; border-radius: 10px; background: #2456e6; color: #fff; margin: 8px 0; }
+  button.big:disabled { background: #b9c2d4; color: #eef1f6; }
+  button.big.done { background: #0a7d33; }
+  button.alt { background: #fff; color: #2456e6; border: 2px solid #2456e6; }
+  .step { border-top: 1px solid #eef0f3; padding: 10px 0; }
+  .step:first-child { border-top: none; }
+  .step .title { font-size: 15px; font-weight: 600; }
+  .step .desc { font-size: 13px; color: #555; margin: 2px 0 6px; line-height: 1.55; }
+  .step .status { font-size: 13px; margin-top: 6px; line-height: 1.6; }
+  .group-title { font-size: 16px; font-weight: 700; margin: 14px 0 4px; }
+  textarea { width: 100%; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; padding: 8px; border: 1px solid #ccd2dc; border-radius: 8px; }
+  a { color: #2456e6; }
+  .hidden { display: none; }
+  #resetLink { font-size: 12px; color: #999; text-decoration: underline; background: none; border: none; padding: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>StockRules 部署（一次性页面）</h1>
+  <p class="sub">
+    这是把 StockRules 合约部署到 <b>Base Sepolia 测试网</b>的一次性页面。<br />
+    一共 <b>21 笔</b>确认：页面会一步步亮起大按钮，你点一下按钮、在欧易钱包里点一次确认，就完成一笔。
+    全部用测试网的假钱，<b>不花真钱</b>。页面<b>永远不会</b>让你输入私钥或助记词——如果看到那种要求，立刻关掉页面。
+  </p>
+
+  <div class="card" id="connectCard">
+    <div class="group-title">第 0 步：连接钱包</div>
+    <p class="sub">必须连上测试钱包 <span class="mono">0x111111cab58e134a2e3ecd8d3fb72488cf01fefa</span>，并且网络是 Base Sepolia（Chain ID 84532）。连错钱包或连错网络，下面的按钮不会亮。</p>
+    <button class="big" id="connectBtn">连接钱包</button>
+    <div id="connectStatus" class="status"></div>
+  </div>
+
+  <div class="card hidden" id="stepsCard">
+    <div class="group-title">部署步骤（共 21 笔）</div>
+    <div id="stepsRoot"></div>
+  </div>
+
+  <div class="card hidden" id="summaryCard">
+    <div class="group-title">全部完成 ✅ 合约地址汇总</div>
+    <div id="summaryRoot" class="mono"></div>
+    <p class="sub" style="margin-top:12px;">下面是前端要用的 config 内容。点「复制 config」，然后把它发给管线（粘贴到聊天里即可），管线会把它放进 demo 站。</p>
+    <textarea id="configOut" rows="18" readonly></textarea>
+    <button class="big alt" id="copyConfigBtn">复制 config</button>
+    <p class="sub">部署记录 deployment.json（同样可以复制发给管线留档）：</p>
+    <textarea id="deploymentOut" rows="12" readonly></textarea>
+    <button class="big alt" id="copyDeploymentBtn">复制 deployment.json</button>
+  </div>
+
+  <p><button id="resetLink">（管线用）清空本页进度重来</button></p>
+</div>
+
+<script src="ethers.min.js"></script>
+<script src="contracts-data.js"></script>
+<script>
+"use strict";
+const EXPECTED_WALLET = "0x111111cab58e134a2e3ecd8d3fb72488cf01fefa";
+const EXPECTED_CHAIN_ID = 84532;
+const EXPECTED_CHAIN_HEX = "0x14a34";
+const READ_RPC = "https://sepolia.base.org";
+const EXPLORER = "https://sepolia.basescan.org";
+const LS_KEY = "stockrules-deploy-1208-v1";
+
+let injected = null;      // window.ethereum / OKX provider
+let provider = null;      // ethers BrowserProvider over injected
+let signer = null;
+let account = null;
+let walletOk = false;
+
+const state = loadState();
+function loadState() {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch (e) {}
+  return { addr: {}, done: {}, hash: {} };
+}
+function saveState() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+}
+
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+function txLink(hash) { return EXPLORER + "/tx/" + hash; }
+function addrLink(a) { return EXPLORER + "/address/" + a; }
+
+function findInjected() {
+  if (window.ethereum) return window.ethereum;
+  if (window.okxwallet) return window.okxwallet;
+  return null;
+}
+
+async function connectWallet() {
+  const st = $("connectStatus");
+  injected = findInjected();
+  if (!injected) {
+    st.innerHTML = '<span class="bad">没有找到钱包。</span>请在欧易 App 里打开这个页面（用欧易的浏览器打开链接），再点连接。';
+    return;
+  }
+  try {
+    const accounts = await injected.request({ method: "eth_requestAccounts" });
+    account = (accounts && accounts[0]) ? accounts[0] : null;
+    if (!account) { st.innerHTML = '<span class="bad">钱包没有给出账号，请重试。</span>'; return; }
+    provider = new ethers.BrowserProvider(injected);
+    signer = await provider.getSigner();
+    await refreshChainStatus();
+    injected.on && injected.on("accountsChanged", () => location.reload());
+    injected.on && injected.on("chainChanged", () => location.reload());
+  } catch (e) {
+    st.innerHTML = '<span class="bad">连接失败：</span>' + esc(e && e.message ? e.message : e);
+  }
+}
+
+async function refreshChainStatus() {
+  const st = $("connectStatus");
+  const net = await provider.getNetwork();
+  const chainId = Number(net.chainId);
+  const bal = await provider.getBalance(account);
+  const balStr = ethers.formatEther(bal);
+  let html = "";
+  html += "当前钱包：<span class='mono'>" + esc(account) + "</span><br />";
+  html += "当前网络 Chain ID：" + chainId + "，余额：" + balStr + " ETH<br />";
+  const addrOk = account.toLowerCase() === EXPECTED_WALLET;
+  const chainOk = chainId === EXPECTED_CHAIN_ID;
+  if (!addrOk) {
+    html += '<span class="bad">✗ 钱包不对。</span>必须用测试钱包 <span class="mono">' + EXPECTED_WALLET + '</span>，请在欧易里切换到这个钱包再点连接。';
+    walletOk = false;
+  } else if (!chainOk) {
+    html += '<span class="bad">✗ 网络不对。</span>请点下面按钮切到 Base Sepolia，或在欧易里手动切换网络。<br /><button class="big alt" id="switchBtn">切换到 Base Sepolia 网络</button>';
+    walletOk = false;
+  } else {
+    html += '<span class="ok">✓ 钱包和网络都对了。</span>下面按顺序点按钮就行，每点一次去欧易里确认一次。';
+    walletOk = true;
+  }
+  st.innerHTML = html;
+  const sw = $("switchBtn");
+  if (sw) sw.onclick = switchChain;
+  if (walletOk) {
+    $("stepsCard").classList.remove("hidden");
+    renderSteps();
+    recoverPending();
+    maybeShowSummary();
+  }
+}
+
+async function switchChain() {
+  try {
+    await injected.request({ method: "wallet_switchEthereumChain", params: [{ chainId: EXPECTED_CHAIN_HEX }] });
+  } catch (e) {
+    if (e && (e.code === 4902 || /Unrecognized chain|not added/i.test(e.message || ""))) {
+      await injected.request({
+        method: "wallet_addEthereumChain",
+        params: [{
+          chainId: EXPECTED_CHAIN_HEX,
+          chainName: "Base Sepolia",
+          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+          rpcUrls: [READ_RPC],
+          blockExplorerUrls: [EXPLORER]
+        }]
+      });
+    } else {
+      $("connectStatus").innerHTML += '<br /><span class="bad">切换失败：</span>' + esc(e && e.message ? e.message : e);
+      return;
+    }
+  }
+  provider = new ethers.BrowserProvider(injected);
+  signer = await provider.getSigner();
+  await refreshChainStatus();
+}
+
+$("connectBtn").onclick = connectWallet;
+$("resetLink").onclick = function () {
+  if (confirm("确定要清空本页记录的部署进度吗？（链上已经部署的合约不会消失，但本页会从头开始）")) {
+    localStorage.removeItem(LS_KEY);
+    location.reload();
+  }
+};
+</script>
+<script>
+"use strict";
+const E = (n) => ethers.parseEther(String(n));
+const STOCKS = [
+  { symbol: "mAAPL", name: "Simulated Apple Inc. (mock)", price: 232 },
+  { symbol: "mNVDA", name: "Simulated NVIDIA Corp. (mock)", price: 187 },
+  { symbol: "mTSLA", name: "Simulated Tesla Inc. (mock)", price: 248 }
+];
+const POOL_USDC = "100000000";
+const POOL_SHARES = "1000000";
+
+function factory(name) {
+  const d = window.CONTRACT_DATA[name];
+  return new ethers.ContractFactory(d.abi, d.bytecode, signer);
+}
+function contractAt(name, addr) {
+  return new ethers.Contract(addr, window.CONTRACT_DATA[name].abi, signer);
+}
+function deployStep(id, group, title, desc, contractName, argsFn, addrKey) {
+  return {
+    id, group, title, desc, addrKey,
+    async send() {
+      const f = factory(contractName);
+      const c = await f.deploy(...argsFn());
+      const hash = c.deploymentTransaction().hash;
+      return { hash, complete: async () => { await c.waitForDeployment(); return await c.getAddress(); } };
+    }
+  };
+}
+function callStep(id, group, title, desc, fn) {
+  return {
+    id, group, title, desc,
+    async send() {
+      const tx = await fn();
+      return { hash: tx.hash, complete: async () => { await tx.wait(); return null; } };
+    }
+  };
+}
+
+const G1 = "第一组：部署 6 个合约";
+const G2 = "第二组：给 3 只模拟股设定初始价格";
+const G3 = "第三组：给模拟资金池注资（每种资产 3 笔：铸币 → 授权 → 注资）";
+const STEPS = [
+  deployStep("feed", G1, "部署价格源 PriceFeed", "记录每只模拟股价格的合约，后面所有规则都读它。", "PriceFeed", () => [], "priceFeed"),
+  deployStep("usdc", G1, "部署模拟美元币 tUSDC", "模拟盘里用的假美元币（Test USD Coin）。", "MockToken", () => ["Test USD Coin (mock)", "tUSDC"], "usdc"),
+  deployStep("mAAPL", G1, "部署模拟股 mAAPL", "模拟苹果股票（mock，不是真股票）。", "MockToken", () => [STOCKS[0].name, STOCKS[0].symbol], "mAAPL"),
+  deployStep("mNVDA", G1, "部署模拟股 mNVDA", "模拟英伟达股票（mock，不是真股票）。", "MockToken", () => [STOCKS[1].name, STOCKS[1].symbol], "mNVDA"),
+  deployStep("mTSLA", G1, "部署模拟股 mTSLA", "模拟特斯拉股票（mock，不是真股票）。", "MockToken", () => [STOCKS[2].name, STOCKS[2].symbol], "mTSLA"),
+  deployStep("engine", G1, "部署规则引擎 RuleEngine", "核心合约：用户写的定投/触发/再平衡规则都由它执行。需要前 5 个合约的地址，所以排在最后。", "RuleEngine",
+    () => [state.addr.priceFeed, state.addr.usdc, [state.addr.mAAPL, state.addr.mNVDA, state.addr.mTSLA]], "ruleEngine"),
+  callStep("price-mAAPL", G2, "给 mAAPL 定价 $232", "把模拟苹果的初始价格写进价格源。", () => contractAt("PriceFeed", state.addr.priceFeed).setPrice(state.addr.mAAPL, E(STOCKS[0].price))),
+  callStep("price-mNVDA", G2, "给 mNVDA 定价 $187", "把模拟英伟达的初始价格写进价格源。", () => contractAt("PriceFeed", state.addr.priceFeed).setPrice(state.addr.mNVDA, E(STOCKS[1].price))),
+  callStep("price-mTSLA", G2, "给 mTSLA 定价 $248", "把模拟特斯拉的初始价格写进价格源。", () => contractAt("PriceFeed", state.addr.priceFeed).setPrice(state.addr.mTSLA, E(STOCKS[2].price))),
+];
+// Pool seeding: mint -> approve -> fundPool for tUSDC then each stock (same order as scripts/deploy.js).
+(function buildPoolSteps() {
+  const assets = [
+    { key: "usdc", label: "tUSDC（模拟美元）", amount: POOL_USDC, amountLabel: "1 亿枚" },
+    { key: "mAAPL", label: "mAAPL", amount: POOL_SHARES, amountLabel: "100 万股" },
+    { key: "mNVDA", label: "mNVDA", amount: POOL_SHARES, amountLabel: "100 万股" },
+    { key: "mTSLA", label: "mTSLA", amount: POOL_SHARES, amountLabel: "100 万股" }
+  ];
+  for (const a of assets) {
+    STEPS.push(callStep("mint-" + a.key, G3, "铸造 " + a.label + " " + a.amountLabel, "先把模拟资产铸到你的测试钱包里，下一步再转进资金池。",
+      () => contractAt("MockToken", state.addr[a.key]).mint(account, E(a.amount))));
+    STEPS.push(callStep("approve-" + a.key, G3, "授权规则引擎使用 " + a.label, "允许 RuleEngine 从你的钱包把这笔模拟资产转进资金池（只限这一次的数额）。",
+      () => contractAt("MockToken", state.addr[a.key]).approve(state.addr.ruleEngine, E(a.amount))));
+    STEPS.push(callStep("fund-" + a.key, G3, "把 " + a.label + " 注资进资金池", "真正把模拟资产转进 RuleEngine 的资金池，用户之后的规则执行就从这个池子成交。",
+      () => contractAt("RuleEngine", state.addr.ruleEngine).fundPool(state.addr[a.key], E(a.amount))));
+  }
+})();
+
+const running = {};
+const stepError = {};
+function stepIndex(id) { return STEPS.findIndex((s) => s.id === id); }
+function allPrevDone(idx) { for (let i = 0; i < idx; i++) if (!state.done[STEPS[i].id]) return false; return true; }
+
+function renderSteps() {
+  const root = $("stepsRoot");
+  root.innerHTML = "";
+  let lastGroup = null;
+  STEPS.forEach((s, idx) => {
+    if (s.group !== lastGroup) {
+      const g = document.createElement("div");
+      g.className = "group-title";
+      g.textContent = s.group;
+      root.appendChild(g);
+      lastGroup = s.group;
+    }
+    const div = document.createElement("div");
+    div.className = "step";
+    const done = !!state.done[s.id];
+    let statusHtml = "";
+    if (done) {
+      statusHtml = '<span class="ok">✓ 已完成</span>';
+      if (s.addrKey && state.addr[s.addrKey]) statusHtml += '<br />合约地址：<a class="mono" href="' + addrLink(state.addr[s.addrKey]) + '" target="_blank" rel="noopener">' + esc(state.addr[s.addrKey]) + "</a>";
+      if (state.hash[s.id]) statusHtml += '<br />交易：<a class="mono" href="' + txLink(state.hash[s.id]) + '" target="_blank" rel="noopener">' + esc(state.hash[s.id]) + "</a>";
+    } else if (running[s.id]) {
+      statusHtml = '<span class="warn">⏳ 已发出，正在等链上确认……</span>';
+      if (state.hash[s.id]) statusHtml += '<br />交易：<a class="mono" href="' + txLink(state.hash[s.id]) + '" target="_blank" rel="noopener">' + esc(state.hash[s.id]) + "</a>";
+    } else if (state.hash[s.id]) {
+      statusHtml = '<span class="warn">这笔已经发出去了，正在核对链上结果……</span><br />交易：<a class="mono" href="' + txLink(state.hash[s.id]) + '" target="_blank" rel="noopener">' + esc(state.hash[s.id]) + "</a>";
+    }
+    if (!done && stepError[s.id]) {
+      statusHtml += '<br /><span class="bad">上次没成功：</span>' + esc(stepError[s.id]) + "<br />如果是在欧易里点了拒绝，可以重新点上面的按钮再试一次。";
+    }
+    const canRun = walletOk && !done && !running[s.id] && allPrevDone(idx);
+    div.innerHTML =
+      '<div class="title">第 ' + (idx + 1) + " 笔：" + esc(s.title) + "</div>" +
+      '<div class="desc">' + esc(s.desc) + "</div>" +
+      '<button class="big' + (done ? " done" : "") + '" id="btn-' + s.id + '"' + (canRun ? "" : " disabled") + ">" +
+      (done ? "✓ 已完成" : "点这里执行第 " + (idx + 1) + " 笔") + "</button>" +
+      '<div class="status" id="status-' + s.id + '">' + statusHtml + "</div>";
+    root.appendChild(div);
+    const btn = $("btn-" + s.id);
+    if (btn && !done) btn.onclick = () => runStep(idx);
+  });
+}
+
+async function runStep(idx) {
+  const s = STEPS[idx];
+  if (running[s.id] || state.done[s.id]) return;
+  running[s.id] = true;
+  delete stepError[s.id];
+  renderSteps();
+  try {
+    const sent = await s.send();
+    state.hash[s.id] = sent.hash;
+    saveState();
+    renderSteps();
+    const addr = await sent.complete();
+    if (s.addrKey && addr) state.addr[s.addrKey] = addr;
+    state.done[s.id] = true;
+    saveState();
+  } catch (e) {
+    stepError[s.id] = e && e.message ? e.message : String(e);
+  }
+  running[s.id] = false;
+  renderSteps();
+  maybeShowSummary();
+}
+
+// If a tx was sent but the page was closed/refreshed before it confirmed,
+// recover its result from the chain instead of sending it twice.
+async function recoverPending() {
+  const read = new ethers.JsonRpcProvider(READ_RPC);
+  let changed = false;
+  let stillPending = false;
+  for (const s of STEPS) {
+    if (state.done[s.id] || !state.hash[s.id]) continue;
+    try {
+      const rcpt = await read.getTransactionReceipt(state.hash[s.id]);
+      if (rcpt && rcpt.status === 1) {
+        if (s.addrKey && rcpt.contractAddress) state.addr[s.addrKey] = rcpt.contractAddress;
+        state.done[s.id] = true;
+        changed = true;
+      } else if (rcpt && rcpt.status === 0) {
+        delete state.hash[s.id]; // failed on chain; allow a manual retry
+        changed = true;
+      } else {
+        stillPending = true;
+      }
+    } catch (e) { stillPending = true; }
+  }
+  if (changed) { saveState(); renderSteps(); maybeShowSummary(); }
+  if (stillPending) setTimeout(recoverPending, 8000);
+}
+
+function buildConfigText() {
+  const stocks = STOCKS.map((s) => ({ symbol: s.symbol, name: s.name, address: state.addr[s.symbol] }));
+  return "// Generated by scripts/deploy.js - do not edit by hand.\n" +
+    "window.STOCKRULES_CONFIG = {\n" +
+    "  chainId: " + EXPECTED_CHAIN_ID + ",\n" +
+    '  rpc: "' + READ_RPC + '",\n' +
+    '  priceFeed: "' + state.addr.priceFeed + '",\n' +
+    '  usdc: "' + state.addr.usdc + '",\n' +
+    '  ruleEngine: "' + state.addr.ruleEngine + '",\n' +
+    "  stocks: " + JSON.stringify(stocks, null, 2) + ",\n" +
+    "};\n";
+}
+function buildDeployment() {
+  return {
+    project: "StockRules",
+    chainId: EXPECTED_CHAIN_ID,
+    deployer: EXPECTED_WALLET,
+    priceFeed: state.addr.priceFeed,
+    usdc: state.addr.usdc,
+    ruleEngine: state.addr.ruleEngine,
+    stocks: STOCKS.map((s) => ({ symbol: s.symbol, name: s.name, address: state.addr[s.symbol], startPriceUSD: s.price })),
+    deployedAt: new Date().toISOString()
+  };
+}
+
+function maybeShowSummary() {
+  const allDone = STEPS.every((s) => state.done[s.id]);
+  if (!allDone) return;
+  const rows = [
+    ["PriceFeed（价格源）", state.addr.priceFeed],
+    ["tUSDC（模拟美元）", state.addr.usdc],
+    ["mAAPL（模拟苹果股）", state.addr.mAAPL],
+    ["mNVDA（模拟英伟达股）", state.addr.mNVDA],
+    ["mTSLA（模拟特斯拉股）", state.addr.mTSLA],
+    ["RuleEngine（规则引擎）", state.addr.ruleEngine]
+  ];
+  $("summaryRoot").innerHTML = rows.map((r) =>
+    esc(r[0]) + '<br /><a href="' + addrLink(r[1]) + '" target="_blank" rel="noopener">' + esc(r[1]) + "</a>"
+  ).join("<br /><br />");
+  $("configOut").value = buildConfigText();
+  $("deploymentOut").value = JSON.stringify(buildDeployment(), null, 2);
+  $("summaryCard").classList.remove("hidden");
+  $("summaryCard").scrollIntoView({ behavior: "smooth" });
+}
+
+function copyText(id, btn) {
+  const el = $(id);
+  const done = () => { const old = btn.textContent; btn.textContent = "已复制 ✓"; setTimeout(() => { btn.textContent = old; }, 2000); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done).catch(() => { el.select(); document.execCommand("copy"); done(); });
+  } else {
+    el.select();
+    document.execCommand("copy");
+    done();
+  }
+}
+$("copyConfigBtn").onclick = function () { copyText("configOut", this); };
+$("copyDeploymentBtn").onclick = function () { copyText("deploymentOut", this); };
+</script>
+</body>
+</html>
